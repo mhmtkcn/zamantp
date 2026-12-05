@@ -6,7 +6,7 @@ Wants=network-online.target
 [Service]
 # Checks the system clock against these servers and sets stratum from them.
 # Replace with your own upstreams, or drop -upstream and set -stratum.
-ExecStart=/usr/local/bin/zamantp -upstream a.st1.ntp.br -upstream b.st1.ntp.br -upstream time.nist.gov
+ExecStart=/usr/local/bin/zamantp -upstream time.google.com -upstream pool.ntp.org
 Restart=on-failure
 RestartSec=1
 
