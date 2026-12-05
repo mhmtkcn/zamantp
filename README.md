@@ -92,12 +92,22 @@ Port 123 must be free. If chrony or ntpd on the same host is also acting as
 a server, turn that off there (chrony: remove `allow` lines, or set
 `port 0`) and let it only discipline the clock.
 
+## Leap seconds and smearing
+
+Google and AWS *smear* leap seconds: their clocks run slightly slow or fast
+for 24 hours instead of jumping. Everyone else, `pool.ntp.org` included,
+steps at midnight. During a smear the two kinds disagree by up to a second.
+Zamantp knows which upstreams smear, never mixes the two kinds, and judges
+the system clock by whichever group agrees with it, so a node keeps serving
+through the leap whichever way its own clock handles it. The disagreement
+is logged. Mark other smearing servers with `-upstream-smear`.
+
 ## Verify a download
 
 Every file in a release comes with SLSA build provenance, signed by the
 GitHub Actions run that built it:
 
-    gh attestation verify zamantp_0.2.0_amd64.deb --owner mhmtkcn
+    gh attestation verify zamantp_0.3.0_amd64.deb --owner mhmtkcn
 
 With the default `-listen :123`, Zamantp binds one socket per local
 address, so replies leave from the address that was asked, and looks again
@@ -111,6 +121,8 @@ once.
     -rescan DUR       how often to look for new or removed local addresses (default 5s)
     -upstream HOST    NTP server to check the clock against, repeatable;
                       sets stratum and reference ID automatically
+    -upstream-smear HOST   an upstream that smears leap seconds, if it is
+                      not a known one (Google and AWS are recognised)
     -max-offset DUR   stop serving if the clock is further than this from upstream (default 100ms)
     -poll DUR         how often to check upstream (default 64s)
     -stratum N        stratum to announce when no -upstream is given (default 3)

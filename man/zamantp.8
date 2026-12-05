@@ -1,4 +1,4 @@
-.TH ZAMANTP 8 "2026-12-05" "Zamantp 0.2.0" "System Administration"
+.TH ZAMANTP 8 "2026-12-05" "Zamantp 0.3.0" "System Administration"
 .SH NAME
 zamantp \- small NTP server
 .SH SYNOPSIS
@@ -38,6 +38,11 @@ How often to look for new or removed local addresses. Default: 5s.
 .TP
 .BI \-upstream " host"
 NTP server to check the system clock against. May be given more than once.
+.TP
+.BI \-upstream\-smear " host"
+An upstream that smears leap seconds, besides the known ones (Google's
+time servers and AWS). Smearing and stepping upstreams are never mixed:
+the system clock is judged by the group that agrees with it.
 .TP
 .BI \-max\-offset " duration"
 Stop serving usable time if the clock differs from upstream by more than

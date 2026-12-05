@@ -69,6 +69,7 @@ type server struct {
 	stratum    byte
 	refid      [4]byte
 	upstreams  []string
+	smearExtra map[string]bool // upstreams marked as smearing with -upstream-smear
 	poll       time.Duration
 	maxOffset  time.Duration
 
@@ -246,14 +247,87 @@ func query(addr string) (*upstream, error) {
 	}
 }
 
+// Leap seconds are handled two ways. Some public servers smear: they run
+// their clocks slow or fast over 24 hours around the leap second. The rest
+// step: the leap second happens at midnight, as in UTC itself. During that
+// window the two kinds disagree by up to a second, so comparing the system
+// clock against a mix of them would look like a broken clock.
+var smearHosts = []string{
+	"time.google.com", "time1.google.com", "time2.google.com", "time3.google.com", "time4.google.com",
+	"time.aws.com", "169.254.169.123", "fd00:ec2::123",
+}
+
+func smears(host string) bool {
+	h := host
+	if hp, _, err := net.SplitHostPort(host); err == nil {
+		h = hp
+	}
+	h = strings.TrimSuffix(strings.ToLower(strings.Trim(h, "[]")), ".")
+	for _, s := range smearHosts {
+		if h == s {
+			return true
+		}
+	}
+	return false
+}
+
+// pick chooses the measurement to judge the system clock by. Smearing and
+// stepping upstreams are never mixed: each group's best (lowest delay)
+// answer is found, and if the groups disagree, the one that agrees with
+// this host's clock wins. A host synced to smeared time then keeps serving
+// through the smear, and so does a host that steps.
+func pick(results []*upstream, smear []bool, maxOffset time.Duration) (best *upstream, disagree time.Duration) {
+	var bestOf [2]*upstream
+	for i, u := range results {
+		if u == nil {
+			continue
+		}
+		g := 0
+		if smear[i] {
+			g = 1
+		}
+		if b := bestOf[g]; b == nil || u.delay < b.delay {
+			bestOf[g] = u
+		}
+	}
+	switch {
+	case bestOf[0] == nil:
+		return bestOf[1], 0
+	case bestOf[1] == nil:
+		return bestOf[0], 0
+	}
+	d := (bestOf[0].offset - bestOf[1].offset).Abs()
+	if d <= maxOffset {
+		// They agree: no leap second in progress, take the closest.
+		if bestOf[1].delay < bestOf[0].delay {
+			return bestOf[1], 0
+		}
+		return bestOf[0], 0
+	}
+	if bestOf[1].offset.Abs() < bestOf[0].offset.Abs() {
+		return bestOf[1], d
+	}
+	return bestOf[0], d
+}
+
 func (s *server) watchUpstreams() {
+	smear := make([]bool, len(s.upstreams))
+	for i, h := range s.upstreams {
+		smear[i] = smears(h) || s.smearExtra[h]
+	}
+	warned := false
 	for {
-		var best *upstream
-		for _, host := range s.upstreams {
-			if u, err := query(host); err == nil && (best == nil || u.delay < best.delay) {
-				best = u
+		results := make([]*upstream, len(s.upstreams))
+		for i, host := range s.upstreams {
+			if u, err := query(host); err == nil {
+				results[i] = u
 			}
 		}
+		best, d := pick(results, smear, s.maxOffset)
+		if d > 0 && !warned {
+			log.Printf("smearing and stepping upstreams disagree by %v (a leap second smear?); judging the clock by the ones that agree with it", d.Round(time.Millisecond))
+		}
+		warned = d > 0
 		if best != nil {
 			s.up.Store(best)
 		}
@@ -495,6 +569,8 @@ func (l *listFlag) Set(s string) error { *l = append(*l, s); return nil }
 func main() {
 	var listen, ups listFlag
 	flag.Var(&listen, "listen", "address to listen on (UDP); repeatable (default \":123\", meaning every local address)")
+	var smearUps listFlag
+	flag.Var(&smearUps, "upstream-smear", "NTP server that smears leap seconds, if it is not a known one (Google, AWS); repeatable, and also used as -upstream")
 	flag.Var(&ups, "upstream", "NTP server to check the system clock against; repeatable. Sets stratum and reference ID automatically")
 	stratum := flag.Int("stratum", 3, "stratum to announce when no -upstream is given (your time daemon's stratum plus one)")
 	refid := flag.String("refid", "127.127.1.0", "reference ID when no -upstream is given: an IPv4 address, or up to 4 letters for stratum 1 (GPS, PPS)")
@@ -541,6 +617,20 @@ func main() {
 		}
 	}()
 
+	s.smearExtra = map[string]bool{}
+	for _, h := range smearUps {
+		s.smearExtra[h] = true
+		s.upstreams = append(s.upstreams, h)
+	}
+	var nSmear int
+	for _, h := range s.upstreams {
+		if smears(h) || s.smearExtra[h] {
+			nSmear++
+		}
+	}
+	if nSmear > 0 && nSmear < len(s.upstreams) {
+		log.Printf("note: the upstreams mix leap-smearing and stepping servers; around a leap second they disagree by up to a second, and Zamantp then judges the clock by the group that agrees with it")
+	}
 	if len(s.upstreams) > 0 {
 		go s.watchUpstreams()
 	}

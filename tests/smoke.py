@@ -77,6 +77,26 @@ ok('root dispersion reported', r['rdisp']>0)
 procs[0].terminate(); procs[0].wait(); time.sleep(10.5)
 r=ask(1126); ok('goes unsynchronised when upstream disappears', r['li']==3 and r['stratum']==0)
 
+# --- leap-second smear: a stepping and a smearing upstream disagree by 0.6s
+import threading
+def fake_ntp(addr, offset, stratum=2):
+    sk=socket.socket(socket.AF_INET,socket.SOCK_DGRAM); sk.bind(addr)
+    def run():
+        while True:
+            b,a=sk.recvfrom(100)
+            t=time.time()+offset; v=(int(t)+EPOCH)<<32 | int((t%1)*2**32)
+            sk.sendto(bytes([0x24,stratum,6,0xec])+bytes(8)+b'FAKE'+struct.pack('!Q',v)+b[40:48]+struct.pack('!QQ',v,v),a)
+    threading.Thread(target=run,daemon=True).start()
+fake_ntp(('127.0.0.31',1131),0.0)
+fake_ntp(('127.0.0.32',1132),0.6)
+p=start(1128,'-trust-clock','-upstream','127.0.0.31:1131','-upstream-smear','127.0.0.32:1132','-poll','1s','-rate','0'); time.sleep(2.5)
+r=ask(1128); ok('mixed upstreams 0.6s apart: still serving, judged by the one that agrees', r and r['li']!=3 and r['stratum']==3)
+p.terminate(); err=p.stderr.read()
+ok('the disagreement and the mix are logged', 'disagree by 600ms' in err and 'mix leap-smearing' in err)
+p=start(1129,'-trust-clock','-upstream-smear','127.0.0.32:1132','-poll','1s','-rate','0'); time.sleep(2.5)
+r=ask(1129); ok('only a far-off upstream: still refuses to serve', r and r['li']==3)
+p.terminate()
+
 # --- robustness
 start(1123,'-trust-clock','-rate','0'); time.sleep(0.4)
 u=socket.socket(socket.AF_INET,socket.SOCK_DGRAM); random.seed(3)
