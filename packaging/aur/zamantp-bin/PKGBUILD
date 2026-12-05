@@ -1,6 +1,6 @@
 # Maintainer: Mehmet Akcin <mhmtkcn at users dot noreply dot github dot com>
 pkgname=zamantp-bin
-pkgver=0.1.0
+pkgver=0.3.0
 pkgrel=1
 pkgdesc="Small NTP server"
 arch=('x86_64' 'aarch64')
@@ -10,8 +10,8 @@ provides=('zamantp')
 conflicts=('zamantp')
 source_x86_64=("$pkgname-$pkgver-x86_64.tar.gz::$url/releases/download/v$pkgver/zamantp_${pkgver}_linux_amd64.tar.gz")
 source_aarch64=("$pkgname-$pkgver-aarch64.tar.gz::$url/releases/download/v$pkgver/zamantp_${pkgver}_linux_arm64.tar.gz")
-sha256sums_x86_64=('0f4de2d69416aa0206e169bf4b0afd09f9698adea9a95d2e540febbccb536aa7')
-sha256sums_aarch64=('9db0ce69b83d2aeab7b4395cb0cb81223511ce715ccad89edb065eef961f7411')
+sha256sums_x86_64=('c014e48f0226ad58c1f201fd71f0ef5743b9e08dc640797043a700496f7f8006')
+sha256sums_aarch64=('8b9bba1ba4b960fd212d7d33503e5cfcc28b7464243535821755d336b2c98964')
 
 package() {
   install -Dm755 zamantp "$pkgdir/usr/bin/zamantp"
