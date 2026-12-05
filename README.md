@@ -92,9 +92,23 @@ Port 123 must be free. If chrony or ntpd on the same host is also acting as
 a server, turn that off there (chrony: remove `allow` lines, or set
 `port 0`) and let it only discipline the clock.
 
+## Verify a download
+
+Every file in a release comes with SLSA build provenance, signed by the
+GitHub Actions run that built it:
+
+    gh attestation verify zamantp_0.2.0_amd64.deb --owner mhmtkcn
+
+With the default `-listen :123`, Zamantp binds one socket per local
+address, so replies leave from the address that was asked, and looks again
+every 5 seconds: an anycast address added to `lo` later is served within
+seconds, and one that is removed is let go. Explicit addresses are bound
+once.
+
 ## Flags
 
     -listen ADDR      address to listen on, repeatable (default ":123", every local address)
+    -rescan DUR       how often to look for new or removed local addresses (default 5s)
     -upstream HOST    NTP server to check the clock against, repeatable;
                       sets stratum and reference ID automatically
     -max-offset DUR   stop serving if the clock is further than this from upstream (default 100ms)

@@ -4,6 +4,12 @@ All notable changes to Zamantp are listed here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions
 follow [Semantic Versioning](https://semver.org/).
 
+## [0.2.0] - 2026-12-05
+
+### Added
+- Addresses added to the host after startup are served within seconds, and removed ones released, when listening on a wildcard address; `-rescan` sets how often to look (#1)
+- SLSA build provenance for every release file, checkable with `gh attestation verify` (#2)
+
 ## [0.1.0] - 2026-12-05
 
 First release.
@@ -17,4 +23,5 @@ First release.
 - Per-client rate limiting with a fixed-size table and occasional RATE kiss-of-death
 - `-version` flag, hardened systemd unit, man page, and .deb and .rpm packages
 
+[0.2.0]: https://github.com/mhmtkcn/zamantp/releases/tag/v0.2.0
 [0.1.0]: https://github.com/mhmtkcn/zamantp/releases/tag/v0.1.0

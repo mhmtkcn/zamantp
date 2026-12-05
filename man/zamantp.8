@@ -1,4 +1,4 @@
-.TH ZAMANTP 8 "2026-12-05" "Zamantp 0.1.0" "System Administration"
+.TH ZAMANTP 8 "2026-12-05" "Zamantp 0.2.0" "System Administration"
 .SH NAME
 zamantp \- small NTP server
 .SH SYNOPSIS
@@ -28,7 +28,13 @@ stratum 0, and clients ignore them.
 Address and port to listen on (UDP). May be given more than once. The
 default,
 .BR :123 ,
-listens on every address the host has at startup.
+listens on every address the host has, one socket per address, and picks
+up addresses added or removed later (see
+.BR \-rescan ).
+Explicit addresses are bound once.
+.TP
+.BI \-rescan " duration"
+How often to look for new or removed local addresses. Default: 5s.
 .TP
 .BI \-upstream " host"
 NTP server to check the system clock against. May be given more than once.
