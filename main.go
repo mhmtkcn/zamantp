@@ -1,0 +1,501 @@
+// Zamantp - a small NTP server.
+//
+// One static binary, no dependencies outside the Go standard library.
+// It serves the host's clock over NTP (RFC 5905, versions 1 to 4). It does
+// not set the clock: run chrony, ntpd or systemd-timesyncd for that, and
+// Zamantp tells clients the truth about whether the clock can be trusted.
+// See README.md.
+package main
+
+import (
+	"crypto/md5"
+	"encoding/binary"
+	"errors"
+	"flag"
+	"fmt"
+	"hash/maphash"
+	"log"
+	"net"
+	"net/netip"
+	"os"
+	"os/signal"
+	"strings"
+	"sync/atomic"
+	"syscall"
+	"time"
+)
+
+const (
+	ntpEpoch   = 2208988800 // seconds from 1900 to 1970
+	packetSize = 48
+	limitSlots = 1 << 16 // rate-limiter table size; memory use is fixed
+	driftPPM   = 15      // assumed worst-case clock drift, per RFC 5905
+)
+
+// state is what the server currently says about its clock. It is rebuilt
+// once a second and swapped in atomically, so the packet path never locks.
+type state struct {
+	leap      byte // 0 ok, 1 leap second insert, 2 delete, 3 clock not synchronised
+	stratum   byte
+	rootDelay uint32
+	rootDisp  uint32
+	refid     [4]byte
+	refTime   uint64
+	why       string // reason when unsynchronised, for the log
+}
+
+// upstream is the latest measurement against a reference NTP server.
+type upstream struct {
+	at        time.Time
+	stratum   byte
+	offset    time.Duration // their clock minus ours
+	delay     time.Duration
+	rootDelay uint32
+	rootDisp  uint32
+	refid     [4]byte
+}
+
+type server struct {
+	st        atomic.Pointer[state]
+	up        atomic.Pointer[upstream]
+	precision int8
+	lim       *limiter
+
+	// configuration
+	trustClock bool
+	stratum    byte
+	refid      [4]byte
+	upstreams  []string
+	poll       time.Duration
+	maxOffset  time.Duration
+
+	served, dropped, limited atomic.Uint64
+}
+
+// ---------------------------------------------------------------- time
+
+func ntp64(t time.Time) uint64 {
+	return uint64(t.Unix()+ntpEpoch)<<32 | uint64(t.Nanosecond())<<32/1e9
+}
+
+// fromNTP64 converts an NTP timestamp to a time, picking the 136-year era
+// closest to ref so the 2036 rollover is handled.
+func fromNTP64(v uint64, ref time.Time) time.Time {
+	sec := int64(v>>32) - ntpEpoch
+	for sec < ref.Unix()-(1<<31) {
+		sec += 1 << 32
+	}
+	return time.Unix(sec, int64(v&0xFFFFFFFF)*1e9>>32)
+}
+
+// short32 encodes a duration in NTP short format (16.16 fixed-point seconds).
+func short32(d time.Duration) uint32 {
+	if d < 0 {
+		d = -d
+	}
+	v := int64(d) * 65536 / int64(time.Second)
+	return uint32(min(v, 0xFFFFFFFF))
+}
+
+func fromShort32(v uint32) time.Duration {
+	return time.Duration(int64(v) * int64(time.Second) / 65536)
+}
+
+// clockPrecision measures how finely the system clock can be read and
+// returns it as a power of two in seconds, as NTP wants it.
+func clockPrecision() int8 {
+	best := time.Second
+	for i := 0; i < 2000; i++ {
+		a := time.Now()
+		b := time.Now()
+		for b.Equal(a) {
+			b = time.Now()
+		}
+		best = min(best, b.Sub(a))
+	}
+	p := int8(0)
+	for d := time.Second; d > best && p > -31; d /= 2 {
+		p--
+	}
+	return p
+}
+
+// ---------------------------------------------------------------- clock state
+
+// kernelClock asks the kernel whether a time daemon is keeping the clock in
+// sync, and how large the error could be.
+func kernelClock() (leap byte, maxErr time.Duration, ok bool) {
+	var tx syscall.Timex
+	code, err := syscall.Adjtimex(&tx) // modes = 0: read-only, needs no privilege
+	const staUnsync, timeIns, timeDel, timeError = 0x40, 1, 2, 5
+	if err != nil || code == timeError || tx.Status&staUnsync != 0 {
+		return 3, 0, false
+	}
+	switch code {
+	case timeIns:
+		leap = 1
+	case timeDel:
+		leap = 2
+	}
+	return leap, time.Duration(tx.Maxerror) * time.Microsecond, true
+}
+
+func (s *server) refresh() {
+	now := time.Now()
+	st := &state{stratum: s.stratum, refid: s.refid}
+	var maxErr time.Duration
+	synced := true
+	if !s.trustClock {
+		if st.leap, maxErr, synced = kernelClock(); !synced {
+			st.why = "the kernel reports the clock is not synchronised (is chrony, ntpd or timesyncd running?)"
+		}
+	}
+	if synced && len(s.upstreams) > 0 {
+		switch u := s.up.Load(); {
+		case u == nil:
+			synced, st.why = false, "no upstream server has answered yet"
+		case now.Sub(u.at) > 4*s.poll+5*time.Second:
+			synced, st.why = false, "no upstream server has answered recently"
+		case u.offset.Abs() > s.maxOffset:
+			synced, st.why = false, fmt.Sprintf("the system clock is %v away from upstream", u.offset.Abs().Round(time.Millisecond))
+		default:
+			age := now.Sub(u.at)
+			st.stratum = u.stratum + 1
+			st.refid = u.refid
+			st.rootDelay = u.rootDelay + short32(u.delay)
+			st.rootDisp = u.rootDisp + short32(u.offset.Abs()+u.delay/2+age*driftPPM/1e6)
+			st.refTime = ntp64(u.at)
+		}
+	} else if synced {
+		st.rootDisp = short32(maxErr)
+		st.refTime = ntp64(now.Truncate(time.Second))
+	}
+	if !synced {
+		// Unsynchronised on the wire: leap 3, stratum 0. Clients discard us.
+		*st = state{leap: 3, why: st.why}
+	}
+	if old := s.st.Load(); old == nil || old.why != st.why {
+		if st.why != "" {
+			log.Printf("NOT serving usable time: %s", st.why)
+		} else {
+			log.Printf("serving time at stratum %d", st.stratum)
+		}
+	}
+	s.st.Store(st)
+}
+
+// ---------------------------------------------------------------- upstream check
+
+var errBadReply = errors.New("unusable reply")
+
+// query measures our clock against one NTP server. It never adjusts anything.
+func query(addr string) (*upstream, error) {
+	if _, _, err := net.SplitHostPort(addr); err != nil {
+		addr = net.JoinHostPort(addr, "123")
+	}
+	c, err := net.DialTimeout("udp", addr, 2*time.Second)
+	if err != nil {
+		return nil, err
+	}
+	defer c.Close()
+	c.SetDeadline(time.Now().Add(2 * time.Second))
+	var p [packetSize]byte
+	p[0] = 4<<3 | 3 // version 4, client
+	t1 := time.Now()
+	sent := ntp64(t1)
+	binary.BigEndian.PutUint64(p[40:], sent)
+	if _, err = c.Write(p[:]); err != nil {
+		return nil, err
+	}
+	var r [128]byte
+	for {
+		n, err := c.Read(r[:])
+		t4 := time.Now()
+		if err != nil {
+			return nil, err
+		}
+		// The reply must echo the exact timestamp we sent; anything else is
+		// stale or forged and is ignored.
+		if n < packetSize || r[0]&7 != 4 || binary.BigEndian.Uint64(r[24:]) != sent {
+			continue
+		}
+		if r[0]>>6 == 3 || r[1] == 0 || r[1] > 15 {
+			return nil, errBadReply
+		}
+		t2 := fromNTP64(binary.BigEndian.Uint64(r[32:]), t1)
+		t3 := fromNTP64(binary.BigEndian.Uint64(r[40:]), t1)
+		u := &upstream{at: t4, stratum: r[1],
+			offset:    (t2.Sub(t1) + t3.Sub(t4)) / 2,
+			delay:     max(t4.Sub(t1)-t3.Sub(t2), 0),
+			rootDelay: binary.BigEndian.Uint32(r[4:]),
+			rootDisp:  binary.BigEndian.Uint32(r[8:])}
+		// Reference ID: the upstream's IPv4 address, or a hash of its IPv6 one.
+		if ap, e := netip.ParseAddrPort(c.RemoteAddr().String()); e == nil {
+			if a := ap.Addr().Unmap(); a.Is4() {
+				u.refid = a.As4()
+			} else {
+				b := a.As16()
+				h := md5.Sum(b[:])
+				copy(u.refid[:], h[:4])
+			}
+		}
+		return u, nil
+	}
+}
+
+func (s *server) watchUpstreams() {
+	for {
+		var best *upstream
+		for _, host := range s.upstreams {
+			if u, err := query(host); err == nil && (best == nil || u.delay < best.delay) {
+				best = u
+			}
+		}
+		if best != nil {
+			s.up.Store(best)
+		}
+		time.Sleep(s.poll)
+	}
+}
+
+// ---------------------------------------------------------------- rate limit
+
+// limiter gives each client address a small budget of packets. It is a
+// fixed-size table of atomics (the GCRA algorithm), so a flood of forged
+// source addresses cannot make it grow or lock.
+type limiter struct {
+	seed     maphash.Seed
+	slots    []atomic.Int64
+	interval int64 // nanoseconds between packets at the sustained rate
+	burst    int64 // nanoseconds of credit a client may run up
+}
+
+func newLimiter(rate float64, burst int) *limiter {
+	if rate <= 0 {
+		return nil
+	}
+	iv := int64(float64(time.Second) / rate)
+	return &limiter{seed: maphash.MakeSeed(), slots: make([]atomic.Int64, limitSlots),
+		interval: iv, burst: iv * int64(max(burst, 1))}
+}
+
+func (l *limiter) allow(a netip.Addr, now int64) bool {
+	if l == nil {
+		return true
+	}
+	b := a.As16()
+	n := 16
+	if !a.Unmap().Is4() {
+		n = 8 // IPv6 clients are limited per /64
+	}
+	slot := &l.slots[maphash.Bytes(l.seed, b[:n])&(limitSlots-1)]
+	for {
+		old := slot.Load()
+		tat := max(old, now)
+		if tat-now > l.burst {
+			return false
+		}
+		if slot.CompareAndSwap(old, tat+l.interval) {
+			return true
+		}
+	}
+}
+
+// ---------------------------------------------------------------- server
+
+// kernelStamp extracts the kernel's receive timestamp (SO_TIMESTAMPNS) from
+// the control data, which is more exact than reading the clock in user space.
+func kernelStamp(oob []byte) (time.Time, bool) {
+	const hdr = 16 // cmsghdr on 64-bit Linux
+	if len(oob) < hdr+16 ||
+		binary.NativeEndian.Uint32(oob[8:]) != syscall.SOL_SOCKET ||
+		binary.NativeEndian.Uint32(oob[12:]) != syscall.SO_TIMESTAMPNS {
+		return time.Time{}, false
+	}
+	return time.Unix(int64(binary.NativeEndian.Uint64(oob[hdr:])), int64(binary.NativeEndian.Uint64(oob[hdr+8:]))), true
+}
+
+func (s *server) serve(c *net.UDPConn) {
+	buf := make([]byte, 1024)
+	oob := make([]byte, 64)
+	var out [packetSize]byte
+	for {
+		n, oobn, _, from, err := c.ReadMsgUDPAddrPort(buf, oob)
+		if err != nil {
+			if errors.Is(err, net.ErrClosed) {
+				return
+			}
+			continue
+		}
+		rx, ok := kernelStamp(oob[:oobn])
+		if !ok {
+			rx = time.Now()
+		}
+		// Answer only client requests (mode 3, or mode 0 from NTPv1). Control
+		// and private modes 6 and 7, the source of NTP amplification attacks,
+		// and replies from other servers are never answered.
+		vn, mode := buf[0]>>3&7, buf[0]&7
+		if n < packetSize || from.Port() == 0 || vn == 0 || !(mode == 3 || (mode == 0 && vn == 1)) {
+			s.dropped.Add(1)
+			continue
+		}
+		out = [packetSize]byte{}
+		copy(out[24:32], buf[40:48]) // origin = the client's transmit time
+		if !s.lim.allow(from.Addr(), rx.UnixNano()) {
+			// Over budget: stay silent, with an occasional "RATE" kiss of
+			// death so well-behaved clients know to slow down.
+			if s.limited.Add(1)&7 == 0 {
+				out[0] = 3<<6 | vn<<3 | 4
+				copy(out[12:], "RATE")
+				c.WriteToUDPAddrPort(out[:], from)
+			}
+			continue
+		}
+		st := s.st.Load()
+		out[0] = st.leap<<6 | vn<<3 | 4
+		out[1] = st.stratum
+		out[2] = buf[2] // poll interval, echoed
+		out[3] = byte(s.precision)
+		binary.BigEndian.PutUint32(out[4:], st.rootDelay)
+		binary.BigEndian.PutUint32(out[8:], st.rootDisp)
+		copy(out[12:16], st.refid[:])
+		binary.BigEndian.PutUint64(out[16:], st.refTime)
+		binary.BigEndian.PutUint64(out[32:], ntp64(rx))
+		binary.BigEndian.PutUint64(out[40:], ntp64(time.Now()))
+		// The reply is always 48 bytes, never larger than the request.
+		c.WriteToUDPAddrPort(out[:], from)
+		s.served.Add(1)
+	}
+}
+
+// expand turns a wildcard listen address into one address per local IP, so
+// replies always leave from the address the request was sent to.
+func expand(addr string) (addrs []string, wildcard bool, err error) {
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		return nil, false, err
+	}
+	want4, want6 := true, true
+	if host != "" {
+		ip, e := netip.ParseAddr(host)
+		if e != nil || !ip.IsUnspecified() {
+			return []string{addr}, false, nil
+		}
+		want4, want6 = ip.Is4(), ip.Is6()
+	}
+	ifaddrs, err := net.InterfaceAddrs()
+	if err != nil {
+		return nil, true, err
+	}
+	for _, a := range ifaddrs {
+		n, ok := a.(*net.IPNet)
+		if !ok {
+			continue
+		}
+		ip, ok := netip.AddrFromSlice(n.IP)
+		if !ok || ip.IsLinkLocalUnicast() {
+			continue
+		}
+		ip = ip.Unmap()
+		if (ip.Is4() && want4) || (ip.Is6() && want6) {
+			addrs = append(addrs, net.JoinHostPort(ip.String(), port))
+		}
+	}
+	return addrs, true, nil
+}
+
+type listFlag []string
+
+func (l *listFlag) String() string     { return strings.Join(*l, ",") }
+func (l *listFlag) Set(s string) error { *l = append(*l, s); return nil }
+
+func main() {
+	var listen, ups listFlag
+	flag.Var(&listen, "listen", "address to listen on (UDP); repeatable (default \":123\", meaning every local address)")
+	flag.Var(&ups, "upstream", "NTP server to check the system clock against; repeatable. Sets stratum and reference ID automatically")
+	stratum := flag.Int("stratum", 3, "stratum to announce when no -upstream is given (your time daemon's stratum plus one)")
+	refid := flag.String("refid", "127.127.1.0", "reference ID when no -upstream is given: an IPv4 address, or up to 4 letters for stratum 1 (GPS, PPS)")
+	rate := flag.Float64("rate", 1, "sustained requests per second allowed per client address; 0 disables the limit")
+	burst := flag.Int("burst", 16, "requests a client may send in a burst before the limit applies")
+	maxOffset := flag.Duration("max-offset", 100*time.Millisecond, "stop serving time if the system clock differs from upstream by more than this")
+	poll := flag.Duration("poll", 64*time.Second, "how often to check the upstream servers")
+	trust := flag.Bool("trust-clock", false, "serve time even if the kernel does not report the clock as synchronised (containers, or hosts synced by a hypervisor)")
+	flag.Parse()
+	log.SetFlags(0)
+
+	if *stratum < 1 || *stratum > 15 {
+		log.Fatal("-stratum must be between 1 and 15")
+	}
+	s := &server{trustClock: *trust, stratum: byte(*stratum), upstreams: ups, poll: max(*poll, time.Second),
+		maxOffset: *maxOffset, lim: newLimiter(*rate, *burst), precision: clockPrecision()}
+	if a, err := netip.ParseAddr(*refid); err == nil && a.Is4() {
+		s.refid = a.As4()
+	} else if len(*refid) >= 1 && len(*refid) <= 4 {
+		copy(s.refid[:], *refid)
+	} else {
+		log.Fatalf("bad -refid %q", *refid)
+	}
+
+	if len(listen) == 0 {
+		listen = listFlag{":123"}
+	}
+	bound := 0
+	for _, spec := range listen {
+		addrs, wildcard, err := expand(spec)
+		if err != nil {
+			log.Fatalf("listen %s: %v", spec, err)
+		}
+		for _, a := range addrs {
+			pc, err := net.ListenPacket("udp", a)
+			if err != nil {
+				if wildcard {
+					log.Printf("skipping %s: %v", a, err)
+					continue
+				}
+				log.Fatalf("listen %s: %v", a, err)
+			}
+			c := pc.(*net.UDPConn)
+			if rc, err := c.SyscallConn(); err == nil {
+				rc.Control(func(fd uintptr) {
+					syscall.SetsockoptInt(int(fd), syscall.SOL_SOCKET, syscall.SO_TIMESTAMPNS, 1)
+				})
+			}
+			for i := 0; i < 4; i++ {
+				go s.serve(c)
+			}
+			log.Printf("listening on %s (udp)", a)
+			bound++
+		}
+	}
+	if bound == 0 {
+		log.Fatal("could not listen on any address")
+	}
+
+	if len(s.upstreams) > 0 {
+		go s.watchUpstreams()
+	}
+	s.refresh()
+	go func() {
+		for range time.Tick(time.Second) {
+			s.refresh()
+		}
+	}()
+
+	sig := make(chan os.Signal, 1)
+	signal.Notify(sig, syscall.SIGUSR1, syscall.SIGINT, syscall.SIGTERM)
+	for g := range sig {
+		if g != syscall.SIGUSR1 {
+			log.Printf("%v, exiting", g)
+			return
+		}
+		st := s.st.Load()
+		line := fmt.Sprintf("served %d, rate-limited %d, ignored %d, stratum %d", s.served.Load(), s.limited.Load(), s.dropped.Load(), st.stratum)
+		if u := s.up.Load(); u != nil {
+			line += fmt.Sprintf(", upstream offset %v delay %v", u.offset.Round(time.Microsecond), u.delay.Round(time.Microsecond))
+		}
+		if st.why != "" {
+			line += ", NOT synchronised: " + st.why
+		}
+		log.Print(line)
+	}
+}
