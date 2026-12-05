@@ -1,0 +1,16 @@
+pkgbase = zamantp-bin
+	pkgdesc = Small NTP server
+	pkgver = 0.1.0
+	pkgrel = 1
+	url = https://github.com/mhmtkcn/zamantp
+	arch = x86_64
+	arch = aarch64
+	license = BSD-3-Clause
+	provides = zamantp
+	conflicts = zamantp
+	source_x86_64 = zamantp-bin-0.1.0-x86_64.tar.gz::https://github.com/mhmtkcn/zamantp/releases/download/v0.1.0/zamantp_0.1.0_linux_amd64.tar.gz
+	sha256sums_x86_64 = 0f4de2d69416aa0206e169bf4b0afd09f9698adea9a95d2e540febbccb536aa7
+	source_aarch64 = zamantp-bin-0.1.0-aarch64.tar.gz::https://github.com/mhmtkcn/zamantp/releases/download/v0.1.0/zamantp_0.1.0_linux_arm64.tar.gz
+	sha256sums_aarch64 = 9db0ce69b83d2aeab7b4395cb0cb81223511ce715ccad89edb065eef961f7411
+
+pkgname = zamantp-bin
