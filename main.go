@@ -373,6 +373,86 @@ func (s *server) serve(c *net.UDPConn) {
 
 // expand turns a wildcard listen address into one address per local IP, so
 // replies always leave from the address the request was sent to.
+type binding struct {
+	c        *net.UDPConn
+	wildcard bool
+}
+
+// listeners keeps one socket per local address, so replies leave from the
+// address that was asked. Addresses from a wildcard spec (":123") are
+// rechecked every few seconds: an anycast address added to lo later is
+// served without a restart, and one that is removed is let go.
+type listeners struct {
+	s      *server
+	specs  []string
+	bound  map[string]*binding
+	failed map[string]bool // logged once, retried quietly
+}
+
+func (ls *listeners) bind(a string, wildcard bool) error {
+	pc, err := net.ListenPacket("udp", a)
+	if err != nil {
+		return err
+	}
+	c := pc.(*net.UDPConn)
+	if rc, err := c.SyscallConn(); err == nil {
+		rc.Control(func(fd uintptr) {
+			syscall.SetsockoptInt(int(fd), syscall.SOL_SOCKET, syscall.SO_TIMESTAMPNS, 1)
+		})
+	}
+	for i := 0; i < 4; i++ {
+		go ls.s.serve(c)
+	}
+	ls.bound[a] = &binding{c: c, wildcard: wildcard}
+	log.Printf("listening on %s (udp)", a)
+	return nil
+}
+
+// sync binds new addresses and releases wildcard ones that are gone. At
+// startup (first), a fixed address that cannot be bound is fatal.
+func (ls *listeners) sync(first bool) error {
+	seen := map[string]bool{}
+	for _, spec := range ls.specs {
+		addrs, wildcard, err := expand(spec)
+		if err != nil {
+			if first {
+				return fmt.Errorf("listen %s: %v", spec, err)
+			}
+			continue
+		}
+		for _, a := range addrs {
+			seen[a] = true
+			if ls.bound[a] != nil {
+				continue
+			}
+			if err := ls.bind(a, wildcard); err != nil {
+				if !wildcard && first {
+					return fmt.Errorf("listen %s: %v", a, err)
+				}
+				if !ls.failed[a] {
+					log.Printf("cannot listen on %s yet: %v (will retry)", a, err)
+					ls.failed[a] = true
+				}
+				continue
+			}
+			delete(ls.failed, a)
+		}
+	}
+	for a, b := range ls.bound {
+		if b.wildcard && !seen[a] {
+			b.c.Close()
+			delete(ls.bound, a)
+			log.Printf("stopped listening on %s: the address is gone", a)
+		}
+	}
+	for a := range ls.failed {
+		if !seen[a] {
+			delete(ls.failed, a)
+		}
+	}
+	return nil
+}
+
 func expand(addr string) (addrs []string, wildcard bool, err error) {
 	host, port, err := net.SplitHostPort(addr)
 	if err != nil {
@@ -422,6 +502,7 @@ func main() {
 	burst := flag.Int("burst", 16, "requests a client may send in a burst before the limit applies")
 	maxOffset := flag.Duration("max-offset", 100*time.Millisecond, "stop serving time if the system clock differs from upstream by more than this")
 	poll := flag.Duration("poll", 64*time.Second, "how often to check the upstream servers")
+	rescan := flag.Duration("rescan", 5*time.Second, "how often to look for new or removed local addresses when listening on a wildcard address")
 	trust := flag.Bool("trust-clock", false, "serve time even if the kernel does not report the clock as synchronised (containers, or hosts synced by a hypervisor)")
 	showVersion := flag.Bool("version", false, "print the version and exit")
 	flag.Parse()
@@ -447,37 +528,18 @@ func main() {
 	if len(listen) == 0 {
 		listen = listFlag{":123"}
 	}
-	bound := 0
-	for _, spec := range listen {
-		addrs, wildcard, err := expand(spec)
-		if err != nil {
-			log.Fatalf("listen %s: %v", spec, err)
-		}
-		for _, a := range addrs {
-			pc, err := net.ListenPacket("udp", a)
-			if err != nil {
-				if wildcard {
-					log.Printf("skipping %s: %v", a, err)
-					continue
-				}
-				log.Fatalf("listen %s: %v", a, err)
-			}
-			c := pc.(*net.UDPConn)
-			if rc, err := c.SyscallConn(); err == nil {
-				rc.Control(func(fd uintptr) {
-					syscall.SetsockoptInt(int(fd), syscall.SOL_SOCKET, syscall.SO_TIMESTAMPNS, 1)
-				})
-			}
-			for i := 0; i < 4; i++ {
-				go s.serve(c)
-			}
-			log.Printf("listening on %s (udp)", a)
-			bound++
-		}
+	ls := &listeners{s: s, specs: listen, bound: map[string]*binding{}, failed: map[string]bool{}}
+	if err := ls.sync(true); err != nil {
+		log.Fatal(err)
 	}
-	if bound == 0 {
+	if len(ls.bound) == 0 {
 		log.Fatal("could not listen on any address")
 	}
+	go func() {
+		for range time.Tick(*rescan) {
+			ls.sync(false)
+		}
+	}()
 
 	if len(s.upstreams) > 0 {
 		go s.watchUpstreams()
