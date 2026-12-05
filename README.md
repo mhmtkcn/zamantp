@@ -61,6 +61,28 @@ Needs Go 1.22 or newer. Cross-compile for ARM servers with `GOARCH=arm64`.
 
 ## Install
 
+### From a package
+
+Download the package for your system from the
+[latest release](https://github.com/mhmtkcn/zamantp/releases/latest), then:
+
+    sudo apt install ./zamantp_0.1.0_amd64.deb        # Debian, Ubuntu
+    sudo dnf install ./zamantp-0.1.0-1.x86_64.rpm     # Fedora, RHEL, Rocky, Alma
+
+ARM64 packages (`arm64` / `aarch64`) are there too. Each release also has
+plain `.tar.gz` archives and a `SHA256SUMS` file.
+
+With Homebrew on Linux:
+
+    brew install mhmtkcn/tap/zamantp
+
+The package installs the binary to `/usr/bin`, a systemd unit and the man
+page (`man zamantp`). It does not start the service. Check the `-upstream`
+servers in the unit, make sure nothing else is serving on port 123, then
+`sudo systemctl enable --now zamantp`.
+
+### From source
+
     install -m 755 zamantp /usr/local/bin/
     cp zamantp.service /etc/systemd/system/     # edit the -upstream servers
     systemctl enable --now zamantp
@@ -84,6 +106,7 @@ a server, turn that off there (chrony: remove `allow` lines, or set
     -burst N          burst allowed before the limit applies (default 16)
     -trust-clock      serve even if the kernel does not report the clock as
                       synchronised (containers, VMs synced by the hypervisor)
+    -version          print the version and exit
 
 Without `-upstream`, set `-stratum` to your time daemon's stratum plus one.
 A host with a GPS or PPS reference would run `-stratum 1 -refid GPS`.

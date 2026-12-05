@@ -1,0 +1,96 @@
+.TH ZAMANTP 8 "2026-12-05" "Zamantp 0.1.0" "System Administration"
+.SH NAME
+zamantp \- small NTP server
+.SH SYNOPSIS
+.B zamantp
+[\fB\-listen\fR \fIaddr\fR]...
+[\fB\-upstream\fR \fIhost\fR]...
+[\fIoptions\fR]
+.br
+.B zamantp \-version
+.SH DESCRIPTION
+.B zamantp
+serves the host's clock to NTP clients (RFC 5905, versions 1 to 4). It
+does not set the clock; a time daemon such as chrony, ntpd or
+systemd-timesyncd does that.
+.PP
+Every second it asks the kernel whether the clock is synchronised. With
+.BR \-upstream ,
+it also measures the clock against reference servers and takes its
+stratum and reference ID from them. If the clock is not synchronised, has
+drifted beyond
+.BR \-max\-offset ,
+or the upstream servers stop answering, replies carry leap indicator 3 and
+stratum 0, and clients ignore them.
+.SH OPTIONS
+.TP
+.BI \-listen " addr"
+Address and port to listen on (UDP). May be given more than once. The
+default,
+.BR :123 ,
+listens on every address the host has at startup.
+.TP
+.BI \-upstream " host"
+NTP server to check the system clock against. May be given more than once.
+.TP
+.BI \-max\-offset " duration"
+Stop serving usable time if the clock differs from upstream by more than
+this. Default: 100ms.
+.TP
+.BI \-poll " duration"
+How often to check the upstream servers. Default: 64s.
+.TP
+.BI \-stratum " n"
+Stratum to announce when no
+.B \-upstream
+is given. Default: 3.
+.TP
+.BI \-refid " id"
+Reference ID when no
+.B \-upstream
+is given: an IPv4 address, or up to four letters for a stratum 1 source
+such as GPS or PPS.
+.TP
+.BI \-rate " n"
+Sustained requests per second allowed per client address (per /64 for
+IPv6). 0 disables the limit. Default: 1.
+.TP
+.BI \-burst " n"
+Requests a client may send in a burst before the limit applies.
+Default: 16.
+.TP
+.B \-trust\-clock
+Serve time even if the kernel does not report the clock as synchronised.
+.TP
+.B \-version
+Print the version and exit.
+.SH SIGNALS
+.TP
+.B SIGUSR1
+Log served, rate-limited and ignored packet counts and the last measured
+upstream offset.
+.SH SECURITY
+Replies are always 48 bytes. Control and private modes (6 and 7, including
+monlist) are not implemented and never answered, and only client requests
+receive replies. Clients over their rate limit get silence and an
+occasional RATE kiss-of-death packet.
+.SH LIMITATIONS
+Does not set the clock. No NTS or symmetric-key authentication, no peer,
+broadcast or interleaved modes, no leap-second smearing and no hardware
+timestamping. Linux only.
+.SH EXAMPLES
+A server with its own GPS reference:
+.PP
+.RS
+.nf
+zamantp \-stratum 1 \-refid GPS
+.fi
+.RE
+.SH SEE ALSO
+.BR chronyd (8),
+.BR ferman (8),
+.BR peyk (8)
+.PP
+https://github.com/mhmtkcn/zamantp
+.SH LICENSE
+BSD 3-Clause.

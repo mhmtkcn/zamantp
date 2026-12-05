@@ -25,6 +25,9 @@ import (
 	"time"
 )
 
+// version is set at build time with -ldflags "-X main.version=..."
+var version = "dev"
+
 const (
 	ntpEpoch   = 2208988800 // seconds from 1900 to 1970
 	packetSize = 48
@@ -420,7 +423,12 @@ func main() {
 	maxOffset := flag.Duration("max-offset", 100*time.Millisecond, "stop serving time if the system clock differs from upstream by more than this")
 	poll := flag.Duration("poll", 64*time.Second, "how often to check the upstream servers")
 	trust := flag.Bool("trust-clock", false, "serve time even if the kernel does not report the clock as synchronised (containers, or hosts synced by a hypervisor)")
+	showVersion := flag.Bool("version", false, "print the version and exit")
 	flag.Parse()
+	if *showVersion {
+		fmt.Println("zamantp", version)
+		return
+	}
 	log.SetFlags(0)
 
 	if *stratum < 1 || *stratum > 15 {

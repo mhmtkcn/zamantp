@@ -1,0 +1,74 @@
+# GoReleaser configuration: builds release archives, .deb and .rpm
+# packages and checksums when a v* tag is pushed. See .github/workflows.
+version: 2
+project_name: zamantp
+
+builds:
+  - id: zamantp
+    binary: zamantp
+    env:
+      - CGO_ENABLED=0
+    goos:
+      - linux
+    goarch:
+      - amd64
+      - arm64
+    flags:
+      - -trimpath
+    ldflags:
+      - -s -w -X main.version={{.Version}}
+    mod_timestamp: "{{ .CommitTimestamp }}"
+
+archives:
+  - formats: [tar.gz]
+    name_template: "{{ .ProjectName }}_{{ .Version }}_{{ .Os }}_{{ .Arch }}"
+    files:
+      - LICENSE
+      - README.md
+      - CHANGELOG.md
+      - man/zamantp.8
+      - zamantp.service
+
+checksum:
+  name_template: SHA256SUMS
+
+nfpms:
+  - id: packages
+    package_name: zamantp
+    file_name_template: "{{ .ConventionalFileName }}"
+    vendor: Mehmet Akcin
+    homepage: https://github.com/mhmtkcn/zamantp
+    maintainer: Mehmet Akcin <mhmtkcn@users.noreply.github.com>
+    description: Small NTP server. One static binary, no dependencies.
+    license: BSD-3-Clause
+    section: net
+    formats:
+      - deb
+      - rpm
+    bindir: /usr/bin
+    contents:
+      - src: packaging/zamantp.service
+        dst: /usr/lib/systemd/system/zamantp.service
+      - src: man/zamantp.8
+        dst: /usr/share/man/man8/zamantp.8
+      - src: LICENSE
+        dst: /usr/share/doc/zamantp/copyright
+      - src: README.md
+        dst: /usr/share/doc/zamantp/README.md
+      - src: CHANGELOG.md
+        dst: /usr/share/doc/zamantp/CHANGELOG.md
+    scripts:
+      postinstall: packaging/postinstall.sh
+      postremove: packaging/postremove.sh
+
+release:
+  github:
+    owner: mhmtkcn
+    name: zamantp
+  header: |
+    Zamantp {{ .Version }}. See [CHANGELOG.md](https://github.com/mhmtkcn/zamantp/blob/main/CHANGELOG.md) for what changed.
+
+    Install on Debian or Ubuntu with `sudo apt install ./zamantp_{{ .Version }}_amd64.deb`, or on Fedora, RHEL and similar with `sudo dnf install ./zamantp-{{ .Version }}-1.x86_64.rpm`. Then read `man zamantp`.
+
+changelog:
+  disable: true
