@@ -9,6 +9,12 @@ memory.
 [Ferman DNS](https://github.com/mhmtkcn/ferman-dns) and
 [Peyk DNS](https://github.com/mhmtkcn/peyk-dns).
 
+## Post-quantum status
+
+**Post-quantum ready.** Network Time Security (RFC 8915) keys come from a TLS 1.3 handshake using the hybrid X25519 + ML-KEM-768 key exchange; replies are authenticated with AES-SIV; `-pq-only` refuses clients without ML-KEM.
+
+Not post-quantum yet: Clients that use plain NTP instead of NTS get unauthenticated time. Certificate signatures are classical (ECDSA/RSA) until public CAs issue post-quantum ones. Release signatures and build provenance are not post-quantum yet (they use ECDSA through Sigstore); ML-DSA signing is planned.
+
 ## How it works
 
 Zamantp does not set the clock. Something else on the host does that:
