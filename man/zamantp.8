@@ -70,6 +70,30 @@ IPv6). 0 disables the limit. Default: 1.
 Requests a client may send in a burst before the limit applies.
 Default: 16.
 .TP
+.BI \-nts\-cert " file"
+Certificate chain (PEM) for NTS key establishment. Turns NTS on.
+.TP
+.BI \-nts\-key " file"
+Private key (PEM) for
+.BR \-nts\-cert .
+.TP
+.BI \-nts\-listen " addr"
+Address for NTS key establishment, TLS 1.3 only. Default: :4460.
+.TP
+.BI \-nts\-cookie\-seed " file"
+At least 32 random bytes. Servers given the same file accept each other's
+cookies. Without it, keys are random for each process.
+.TP
+.BI \-nts\-ntp\-port " n"
+NTP port to tell NTS clients, if not 123.
+.TP
+.BI \-nts\-ntp\-server " host"
+NTP server to tell NTS clients, if not this one.
+.TP
+.B \-pq\-only
+Refuse NTS clients that cannot use the hybrid post-quantum key exchange
+X25519MLKEM768.
+.TP
 .B \-trust\-clock
 Serve time even if the kernel does not report the clock as synchronised.
 .TP
@@ -78,15 +102,20 @@ Print the version and exit.
 .SH SIGNALS
 .TP
 .B SIGUSR1
-Log served, rate-limited and ignored packet counts and the last measured
-upstream offset.
+Log served, rate-limited and ignored packet counts, the last measured
+upstream offset, and NTS counts.
+.TP
+.B SIGHUP
+Reload the NTS certificate.
 .SH SECURITY
-Replies are always 48 bytes. Control and private modes (6 and 7, including
+A reply is never larger than its request. NTS (RFC 8915) authenticates
+replies with AES-SIV, using keys from a TLS 1.3 handshake that prefers
+X25519MLKEM768. Control and private modes (6 and 7, including
 monlist) are not implemented and never answered, and only client requests
 receive replies. Clients over their rate limit get silence and an
 occasional RATE kiss-of-death packet.
 .SH LIMITATIONS
-Does not set the clock. No NTS or symmetric-key authentication, no peer,
+Does not set the clock. No symmetric-key authentication, no peer,
 broadcast or interleaved modes, no leap-second smearing and no hardware
 timestamping. Linux only.
 .SH EXAMPLES
@@ -95,6 +124,16 @@ A server with its own GPS reference:
 .RS
 .nf
 zamantp \-stratum 1 \-refid GPS
+.fi
+.RE
+.PP
+With NTS, shared by every node of an anycast fleet:
+.PP
+.RS
+.nf
+zamantp \-upstream time.google.com \-upstream pool.ntp.org \e
+    \-nts\-cert /etc/zamantp/cert.pem \-nts\-key /etc/zamantp/key.pem \e
+    \-nts\-cookie\-seed /etc/zamantp/nts\-seed
 .fi
 .RE
 .SH SEE ALSO

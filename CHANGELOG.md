@@ -4,6 +4,18 @@ All notable changes to Zamantp are listed here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions
 follow [Semantic Versioning](https://semver.org/).
 
+## [0.4.0] - 2026-12-05
+
+### Added
+- Network Time Security (RFC 8915): key establishment on TCP 4460 and authenticated NTP with AEAD_AES_SIV_CMAC_256, checked with chrony (#4)
+- The key exchange is TLS 1.3 preferring hybrid X25519MLKEM768, so recorded sessions stay safe from future quantum computers; `-pq-only` refuses clients without it
+- Stateless cookies under daily keys; `-nts-cookie-seed` lets every server in an anycast fleet accept each other's cookies
+- `SIGHUP` reloads the NTS certificate; `SIGUSR1` reports key establishments (post-quantum or not), authenticated replies and NAKs
+- Go tests (RFC 5297 and RFC 4493 vectors, tampering, forged cookies, fleet cookies, fuzzing) and `tests/nts.sh`, a chrony interop test
+
+### Changed
+- Needs Go 1.25
+
 ## [0.3.0] - 2026-12-05
 
 ### Fixed
@@ -31,6 +43,7 @@ First release.
 - Per-client rate limiting with a fixed-size table and occasional RATE kiss-of-death
 - `-version` flag, hardened systemd unit, man page, and .deb and .rpm packages
 
+[0.4.0]: https://github.com/mhmtkcn/zamantp/releases/tag/v0.4.0
 [0.3.0]: https://github.com/mhmtkcn/zamantp/releases/tag/v0.3.0
 [0.2.0]: https://github.com/mhmtkcn/zamantp/releases/tag/v0.2.0
 [0.1.0]: https://github.com/mhmtkcn/zamantp/releases/tag/v0.1.0

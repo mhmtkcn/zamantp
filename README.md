@@ -27,8 +27,9 @@ be trusted:
 
 ## Security
 
-- **No amplification.** A reply is always 48 bytes, never larger than the
-  request. The control and private modes (6 and 7, including `monlist`)
+- **No amplification.** A reply is never larger than the request: 48
+  bytes for plain NTP, and NTS replies carry at most as many fresh cookies
+  as the client made room for. The control and private modes (6 and 7, including `monlist`)
   that made NTP a DDoS weapon are not implemented and are never answered.
 - **No reflection loops.** Only client requests are answered. Packets that
   look like server replies or peer traffic are dropped.
@@ -45,19 +46,53 @@ be trusted:
 ## What it does not do
 
 - Set or steer the system clock
-- NTS (Network Time Security) or symmetric-key authentication, so clients
-  cannot cryptographically verify the replies
+- Symmetric-key (MAC) authentication; use NTS instead
 - Peer (symmetric), broadcast or interleaved modes
 - Leap-second smearing
 - Hardware (NIC) timestamping
 
 If you need those, use chrony or ntpd-rs.
 
+## Network Time Security, post-quantum
+
+Plain NTP has no authentication: anyone on the path can shift a client's
+clock, and with it certificate expiry, TOTP codes, logs and Kerberos.
+NTS (RFC 8915) fixes that. Zamantp runs both halves:
+
+- **Key establishment** on TCP 4460 over TLS 1.3, preferring the hybrid
+  X25519 + ML-KEM-768 key exchange. The keys that protect a client's time
+  come out of that handshake, so a recording made today cannot be
+  decrypted later by a quantum computer. `-pq-only` refuses clients that
+  cannot do ML-KEM.
+- **Authenticated NTP** on the usual port, with AEAD_AES_SIV_CMAC_256.
+  Replies that fail to authenticate get an `NTSN` kiss so the client
+  re-keys; nothing is answered in the clear for an NTS request.
+
+The server keeps no per-client state: everything it needs is in the
+client's cookies, sealed under a key that changes daily. Give every server
+in a fleet the same `-nts-cookie-seed` file and a cookie from one works at
+all of them, so a client keeps its time when anycast moves it.
+
+    head -c 64 /dev/urandom > /etc/zamantp/nts-seed     # once, copy to every node
+    zamantp -upstream time.google.com -upstream pool.ntp.org \
+        -nts-cert /etc/zamantp/cert.pem -nts-key /etc/zamantp/key.pem \
+        -nts-cookie-seed /etc/zamantp/nts-seed
+
+Any certificate clients trust will do, such as one from Let's Encrypt.
+`kill -HUP` reloads it without dropping anyone. Clients: chrony 4.0+
+(`server time.example.net iburst nts`), ntpd-rs, and NTPsec.
+
+The signature on the certificate is still classical (ECDSA or RSA). That is
+fine for now: a quantum computer would have to exist while the session is
+being set up to forge it, unlike the key exchange, which can be attacked
+years later from a recording. Post-quantum certificates will follow when
+public CAs issue them.
+
 ## Build
 
     CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o zamantp .
 
-Needs Go 1.22 or newer. Cross-compile for ARM servers with `GOARCH=arm64`.
+Needs Go 1.25 or newer. Cross-compile for ARM servers with `GOARCH=arm64`.
 
 ## Install
 
@@ -130,6 +165,14 @@ once.
                       or up to 4 letters for a stratum 1 source (GPS, PPS)
     -rate N           requests per second allowed per client; 0 disables (default 1)
     -burst N          burst allowed before the limit applies (default 16)
+    -nts-cert FILE    certificate chain (PEM) for NTS; turns NTS on
+    -nts-key FILE     private key (PEM) for -nts-cert
+    -nts-listen ADDR  address for NTS key establishment (default ":4460")
+    -nts-cookie-seed FILE  at least 32 random bytes shared by every server in
+                      a fleet so cookies work everywhere (default: random per process)
+    -nts-ntp-port N   NTP port to tell NTS clients, if not 123
+    -nts-ntp-server H NTP server to tell NTS clients, if not this one
+    -pq-only          refuse NTS clients without X25519MLKEM768
     -trust-clock      serve even if the kernel does not report the clock as
                       synchronised (containers, VMs synced by the hypervisor)
     -version          print the version and exit
@@ -137,15 +180,22 @@ once.
 Without `-upstream`, set `-stratum` to your time daemon's stratum plus one.
 A host with a GPS or PPS reference would run `-stratum 1 -refid GPS`.
 
-`kill -USR1` prints served, rate-limited and ignored packet counts, and the
-last measured offset from upstream.
+`kill -USR1` prints served, rate-limited and ignored packet counts, the
+last measured offset from upstream, and NTS key establishments (how many
+were post-quantum), authenticated replies and NAKs. `kill -HUP` reloads the
+NTS certificate.
 
 ## Test
 
+    go test ./...
     python3 tests/smoke.py ./zamantp
+    sh tests/nts.sh ./zamantp          # needs chrony and openssl, as root
 
 Covers the protocol, the requests that must be ignored, rate limiting, a
-second server chained to the first, and 20,000 random packets.
+second server chained to the first, and 20,000 random packets. The Go tests
+check AES-SIV and CMAC against the RFC 5297 and RFC 4493 vectors, the
+post-quantum key exchange, tampered and forged requests, and cookies
+shared across a fleet. `nts.sh` has chrony sync to Zamantp over NTS.
 
 ## License
 

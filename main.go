@@ -74,6 +74,8 @@ type server struct {
 	maxOffset  time.Duration
 
 	served, dropped, limited atomic.Uint64
+	nts                      *ntsKE // nil when NTS is off
+	ntsAuthed, ntsNaks       atomic.Uint64
 }
 
 // ---------------------------------------------------------------- time
@@ -393,7 +395,7 @@ func kernelStamp(oob []byte) (time.Time, bool) {
 }
 
 func (s *server) serve(c *net.UDPConn) {
-	buf := make([]byte, 1024)
+	buf := make([]byte, 2048)
 	oob := make([]byte, 64)
 	var out [packetSize]byte
 	for {
@@ -438,8 +440,34 @@ func (s *server) serve(c *net.UDPConn) {
 		copy(out[12:16], st.refid[:])
 		binary.BigEndian.PutUint64(out[16:], st.refTime)
 		binary.BigEndian.PutUint64(out[32:], ntp64(rx))
+		// NTS: authenticate the request and the reply (RFC 8915).
+		if n > packetSize && s.nts != nil {
+			req, err := parseNTS(buf[:n])
+			switch {
+			case err == errNotNTS:
+			case err != nil:
+				s.dropped.Add(1)
+				continue
+			default:
+				now := time.Now()
+				binary.BigEndian.PutUint64(out[40:], ntp64(now))
+				reply, authed := s.nts.ntsReply(buf[:n], req, out[:], now)
+				if reply == nil {
+					s.dropped.Add(1)
+					continue
+				}
+				c.WriteToUDPAddrPort(reply, from)
+				if authed {
+					s.ntsAuthed.Add(1)
+					s.served.Add(1)
+				} else {
+					s.ntsNaks.Add(1)
+				}
+				continue
+			}
+		}
 		binary.BigEndian.PutUint64(out[40:], ntp64(time.Now()))
-		// The reply is always 48 bytes, never larger than the request.
+		// The reply is 48 bytes, never larger than the request.
 		c.WriteToUDPAddrPort(out[:], from)
 		s.served.Add(1)
 	}
@@ -579,6 +607,13 @@ func main() {
 	maxOffset := flag.Duration("max-offset", 100*time.Millisecond, "stop serving time if the system clock differs from upstream by more than this")
 	poll := flag.Duration("poll", 64*time.Second, "how often to check the upstream servers")
 	rescan := flag.Duration("rescan", 5*time.Second, "how often to look for new or removed local addresses when listening on a wildcard address")
+	ntsCert := flag.String("nts-cert", "", "certificate chain (PEM) for NTS key establishment; turns NTS on")
+	ntsKey := flag.String("nts-key", "", "private key (PEM) for -nts-cert")
+	ntsListen := flag.String("nts-listen", ":4460", "address for NTS key establishment (TLS 1.3)")
+	ntsSeed := flag.String("nts-cookie-seed", "", "file of at least 32 random bytes shared by every server in a fleet, so NTS cookies from one work at all; default: random keys per process")
+	ntsPort := flag.Uint("nts-ntp-port", 0, "NTP port to tell NTS clients, if not 123")
+	ntsServer := flag.String("nts-ntp-server", "", "NTP server name or address to tell NTS clients, if not this one")
+	pqOnly := flag.Bool("pq-only", false, "refuse NTS clients that cannot use the post-quantum X25519MLKEM768 key exchange")
 	trust := flag.Bool("trust-clock", false, "serve time even if the kernel does not report the clock as synchronised (containers, or hosts synced by a hypervisor)")
 	showVersion := flag.Bool("version", false, "print the version and exit")
 	flag.Parse()
@@ -631,6 +666,34 @@ func main() {
 	if nSmear > 0 && nSmear < len(s.upstreams) {
 		log.Printf("note: the upstreams mix leap-smearing and stepping servers; around a leap second they disagree by up to a second, and Zamantp then judges the clock by the group that agrees with it")
 	}
+	if *ntsCert != "" || *ntsKey != "" {
+		if *ntsCert == "" || *ntsKey == "" {
+			log.Fatal("-nts-cert and -nts-key go together")
+		}
+		ck, err := newCookieKeys(*ntsSeed)
+		if err != nil {
+			log.Fatalf("-nts-cookie-seed: %v", err)
+		}
+		ke := &ntsKE{cookies: ck, ntpPort: uint16(*ntsPort), ntpServer: *ntsServer, pqOnly: *pqOnly, slots: make(chan struct{}, 256)}
+		if err := ke.loadCert(*ntsCert, *ntsKey); err != nil {
+			log.Fatal(err)
+		}
+		l, err := net.Listen("tcp", *ntsListen)
+		if err != nil {
+			log.Fatalf("-nts-listen %s: %v", *ntsListen, err)
+		}
+		s.nts = ke
+		go ke.serve(l)
+		kx := "X25519MLKEM768 preferred"
+		if *pqOnly {
+			kx = "X25519MLKEM768 only"
+		}
+		shared := "keys local to this server"
+		if *ntsSeed != "" {
+			shared = "keys shared through the seed file"
+		}
+		log.Printf("NTS key establishment on %s (TLS 1.3, %s; cookies: %s)", *ntsListen, kx, shared)
+	}
 	if len(s.upstreams) > 0 {
 		go s.watchUpstreams()
 	}
@@ -642,8 +705,18 @@ func main() {
 	}()
 
 	sig := make(chan os.Signal, 1)
-	signal.Notify(sig, syscall.SIGUSR1, syscall.SIGINT, syscall.SIGTERM)
+	signal.Notify(sig, syscall.SIGHUP, syscall.SIGUSR1, syscall.SIGINT, syscall.SIGTERM)
 	for g := range sig {
+		if g == syscall.SIGHUP {
+			if s.nts != nil {
+				if err := s.nts.loadCert(*ntsCert, *ntsKey); err != nil {
+					log.Printf("reload: keeping the old NTS certificate: %v", err)
+				} else {
+					log.Printf("reload: NTS certificate reloaded")
+				}
+			}
+			continue
+		}
 		if g != syscall.SIGUSR1 {
 			log.Printf("%v, exiting", g)
 			return
@@ -657,5 +730,8 @@ func main() {
 			line += ", NOT synchronised: " + st.why
 		}
 		log.Print(line)
+		if s.nts != nil {
+			log.Print(s.nts.status(s.ntsAuthed.Load(), s.ntsNaks.Load()))
+		}
 	}
 }
