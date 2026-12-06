@@ -9,7 +9,7 @@ func TestSmears(t *testing.T) {
 	for h, want := range map[string]bool{
 		"time.google.com": true, "TIME2.google.com.": true, "time.google.com:123": true,
 		"169.254.169.123": true, "[fd00:ec2::123]:123": true,
-		"pool.ntp.org": false, "time.cloudflare.com": false, "ntp.example": false,
+		"pool.ntp.org": false, "time.apple.com": false, "ntp.example": false,
 	} {
 		if smears(h) != want {
 			t.Errorf("smears(%q) = %v", h, !want)
