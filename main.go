@@ -96,11 +96,15 @@ func fromNTP64(v uint64, ref time.Time) time.Time {
 
 // short32 encodes a duration in NTP short format (16.16 fixed-point seconds).
 func short32(d time.Duration) uint32 {
+	// Clamp before taking the absolute value or multiplying.
+	const limit = 65536 * time.Second
+	if d >= limit || d <= -limit {
+		return 0xFFFFFFFF
+	}
 	if d < 0 {
 		d = -d
 	}
-	v := int64(d) * 65536 / int64(time.Second)
-	return uint32(min(v, 0xFFFFFFFF))
+	return uint32(int64(d) * 65536 / int64(time.Second))
 }
 
 func fromShort32(v uint32) time.Duration {

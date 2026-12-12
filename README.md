@@ -59,6 +59,26 @@ be trusted:
 
 If you need those, use chrony or ntpd-rs.
 
+## Standards and interoperability
+
+Zamantp implements the server side of NTP and optional Network Time
+Security (NTS). The following RFCs describe the behavior it implements or
+relies on; this is a feature map, not a claim of exhaustive conformance.
+
+| Area | IETF references | Zamantp scope |
+|---|---|---|
+| NTP protocol and time formats | [RFC 5905](https://www.rfc-editor.org/info/rfc5905) | Client/server messages, timestamps, era rollover and clock-quality fields |
+| NTP operations | [RFC 8633](https://www.rfc-editor.org/info/rfc8633) | Operational guidance; the host's time discipline remains external |
+| Network Time Security | [RFC 8915](https://www.rfc-editor.org/info/rfc8915) | NTS key establishment and authenticated NTP responses |
+| TLS for NTS | [RFC 8446](https://www.rfc-editor.org/info/rfc8446) | TLS 1.3 for NTS key establishment |
+| Authentication primitives | [RFC 5297](https://www.rfc-editor.org/info/rfc5297), [RFC 4493](https://www.rfc-editor.org/info/rfc4493) | AES-SIV and CMAC; covered by published test vectors |
+
+Zamantp does not discipline the host clock or implement every NTP operating
+mode. Plain NTP is not authenticated; NTS protection and certificate
+signature limitations are described below. The [Test](#test) section
+documents unit and interoperability testing. Independent review is still
+needed before making a complete standards or cryptographic assurance claim.
+
 ## Network Time Security, post-quantum
 
 Plain NTP has no authentication: anyone on the path can shift a client's
