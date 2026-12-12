@@ -4,6 +4,16 @@ All notable changes to Zamantp are listed here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions
 follow [Semantic Versioning](https://semver.org/).
 
+## [0.4.1] - 2026-12-12
+
+### Fixed
+- Root delay and root dispersion are clamped before they are converted to NTP short format, so an extreme value (a very bad upstream or a long-stale clock) is reported as the maximum instead of wrapping around to a small, wrong number (#5)
+
+### Changed
+- Examples and tests use non-Cloudflare addresses
+- README: the standards Zamantp implements, with links to each RFC
+- CI runs the tests with the race detector, and a release only builds after gofmt, vet and the tests pass
+
 ## [0.4.0] - 2026-12-05
 
 ### Added
