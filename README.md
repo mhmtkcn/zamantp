@@ -9,6 +9,11 @@ memory.
 [Ferman DNS](https://github.com/mhmtkcn/ferman-dns) and
 [Peyk DNS](https://github.com/mhmtkcn/peyk-dns).
 
+> **Before production use.** Use this software at your own risk. We
+> recommend testing each release in a staging environment that mirrors
+> production. In particular, check clock accuracy, client compatibility and
+> behavior when upstream time sources fail.
+
 ## Post-quantum status
 
 **Post-quantum ready.** Network Time Security (RFC 8915) keys come from a TLS 1.3 handshake using the hybrid X25519 + ML-KEM-768 key exchange; replies are authenticated with AES-SIV; `-pq-only` refuses clients without ML-KEM.
