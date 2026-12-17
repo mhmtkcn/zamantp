@@ -13,6 +13,7 @@ import (
 	"os"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 )
 
@@ -60,9 +61,26 @@ type cookieKeys struct {
 func newCookieKeys(seedFile string) (*cookieKeys, error) {
 	ck := &cookieKeys{keys: map[uint32]*siv{}}
 	if seedFile != "" {
-		b, err := os.ReadFile(seedFile)
+		fd, err := syscall.Open(seedFile, syscall.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK|syscall.O_CLOEXEC, 0)
 		if err != nil {
 			return nil, err
+		}
+		f := os.NewFile(uintptr(fd), seedFile)
+		defer f.Close()
+		st, err := f.Stat()
+		if err != nil {
+			return nil, err
+		}
+		owner, ok := st.Sys().(*syscall.Stat_t)
+		if !ok || (owner.Uid != 0 && owner.Uid != uint32(os.Geteuid())) || !st.Mode().IsRegular() || st.Mode().Perm()&0077 != 0 {
+			return nil, errors.New("NTS cookie seed must be a private regular file (0600 or 0400)")
+		}
+		b, err := io.ReadAll(io.LimitReader(f, 4097))
+		if err != nil {
+			return nil, err
+		}
+		if len(b) > 4096 {
+			return nil, errors.New("NTS cookie seed too large")
 		}
 		if len(b) < 32 {
 			return nil, errors.New("the cookie seed file must hold at least 32 random bytes (head -c 64 /dev/urandom > file)")

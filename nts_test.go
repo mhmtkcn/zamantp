@@ -266,3 +266,26 @@ func FuzzParseNTS(f *testing.F) {
 		}
 	})
 }
+
+func TestCookieSeedPermissions(t *testing.T) {
+	p := writeTemp(t, bytes.Repeat([]byte{1}, 32))
+	if _, e := newCookieKeys(p); e != nil {
+		t.Fatal(e)
+	}
+	if e := os.Chmod(p, 0644); e != nil {
+		t.Fatal(e)
+	}
+	if _, e := newCookieKeys(p); e == nil {
+		t.Fatal("accepted readable seed")
+	}
+	if e := os.Chmod(p, 0600); e != nil {
+		t.Fatal(e)
+	}
+	link := p + ".link"
+	if e := os.Symlink(p, link); e != nil {
+		t.Fatal(e)
+	}
+	if _, e := newCookieKeys(link); e == nil {
+		t.Fatal("accepted symlink")
+	}
+}
