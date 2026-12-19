@@ -233,3 +233,7 @@ shared across a fleet. `nts.sh` has chrony sync to Zamantp over NTS.
 BSD 3-Clause. See LICENSE.
 
 NTS cookie seed files must be private regular files (0600 or 0400), not symlinks, and contain 32–4096 bytes.
+
+## Project information
+
+Project overview: [Zamantp](https://mehmet.akcin.net/tools/zamantp/), an open-source project by [Mehmet Akcin](https://mehmet.akcin.net/).
