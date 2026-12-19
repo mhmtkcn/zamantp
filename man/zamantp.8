@@ -112,8 +112,15 @@ A reply is never larger than its request. NTS (RFC 8915) authenticates
 replies with AES-SIV, using keys from a TLS 1.3 handshake that prefers
 X25519MLKEM768. Control and private modes (6 and 7, including
 monlist) are not implemented and never answered, and only client requests
-receive replies. Clients over their rate limit get silence and an
-occasional RATE kiss-of-death packet.
+receive replies. Clients over their rate limit get an answer to a
+random quarter of their requests, so a flood with a forged source address
+cannot cut that address off. The rest get silence and an occasional RATE
+kiss-of-death packet. Authenticated NTS requests have a budget of their
+own. One IPv4 address or IPv6 /56 can hold 16 NTS key establishment
+connections at a time.
+.PP
+With three or more upstream servers, those far from the median are
+ignored.
 .SH LIMITATIONS
 Does not set the clock. No symmetric-key authentication, no peer,
 broadcast or interleaved modes, no leap-second smearing and no hardware

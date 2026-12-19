@@ -45,12 +45,20 @@ be trusted:
 - **No reflection loops.** Only client requests are answered. Packets that
   look like server replies or peer traffic are dropped.
 - **Per-client rate limit.** Each address (each /64 for IPv6) gets a burst
-  of 16 requests and then one per second. Beyond that it gets silence, with
-  an occasional `RATE` kiss-of-death so well-behaved clients back off. The
-  limiter is a fixed-size table, so a flood of forged addresses cannot
+  of 16 requests and then one per second. Beyond that a random quarter of
+  its requests is answered, so a flood with a forged source address cannot
+  cut that address off. The rest get silence, with an occasional `RATE`
+  kiss-of-death so well-behaved clients back off. Authenticated NTS
+  requests have a budget of their own. The limiter is a fixed-size table, so a flood of forged addresses cannot
   make it grow.
 - **Upstream replies are checked.** A reply must echo the exact timestamp
-  that was sent and come from the server that was asked.
+  that was sent and come from the server that was asked. Replies with
+  impossible timestamps, stratum 15, or a root distance over 1.5 seconds
+  are refused. With three or more upstreams, those far from the median are
+  ignored, so use at least three if you can.
+- **NTS connections are capped.** One IPv4 address or IPv6 /56 can hold 16
+  key establishment connections at a time, and a TLS handshake has 3
+  seconds to finish.
 - **Unprivileged.** The systemd unit runs it as a throwaway user whose only
   extra right is binding port 123.
 

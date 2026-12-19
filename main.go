@@ -15,10 +15,12 @@ import (
 	"fmt"
 	"hash/maphash"
 	"log"
+	"math/rand/v2"
 	"net"
 	"net/netip"
 	"os"
 	"os/signal"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"syscall"
@@ -198,6 +200,11 @@ func (s *server) refresh() {
 
 var errBadReply = errors.New("unusable reply")
 
+const (
+	maxUpstreamDistance = 1500 * time.Millisecond // root delay/2 + root dispersion, the limit ntpd uses
+	delayTolerance      = time.Millisecond        // timestamp noise allowed in an upstream's reply
+)
+
 // query measures our clock against one NTP server. It never adjusts anything.
 func query(addr string) (*upstream, error) {
 	if _, _, err := net.SplitHostPort(addr); err != nil {
@@ -229,11 +236,20 @@ func query(addr string) (*upstream, error) {
 		if n < packetSize || r[0]&7 != 4 || binary.BigEndian.Uint64(r[24:]) != sent {
 			continue
 		}
-		if r[0]>>6 == 3 || r[1] == 0 || r[1] > 15 {
+		// Stratum 15 is refused too: we would have to announce 16, "not synchronised".
+		if r[0]>>6 == 3 || r[1] == 0 || r[1] >= 15 {
+			return nil, errBadReply
+		}
+		if fromShort32(binary.BigEndian.Uint32(r[4:]))/2+fromShort32(binary.BigEndian.Uint32(r[8:])) > maxUpstreamDistance {
 			return nil, errBadReply
 		}
 		t2 := fromNTP64(binary.BigEndian.Uint64(r[32:]), t1)
 		t3 := fromNTP64(binary.BigEndian.Uint64(r[40:]), t1)
+		// The upstream cannot have held our request for longer than the round
+		// trip took, or sent the reply before the request came in.
+		if held := t3.Sub(t2); held < -delayTolerance || held > t4.Sub(t1)+delayTolerance {
+			return nil, errBadReply
+		}
 		u := &upstream{at: t4, stratum: r[1],
 			offset:    (t2.Sub(t1) + t3.Sub(t4)) / 2,
 			delay:     max(t4.Sub(t1)-t3.Sub(t2), 0),
@@ -281,16 +297,33 @@ func smears(host string) bool {
 // stepping upstreams are never mixed: each group's best (lowest delay)
 // answer is found, and if the groups disagree, the one that agrees with
 // this host's clock wins. A host synced to smeared time then keeps serving
-// through the smear, and so does a host that steps.
+// through the smear, and so does a host that steps. In a group of three or
+// more, only answers close to the group's median count, so one upstream with
+// a wrong clock cannot win by claiming the lowest delay.
 func pick(results []*upstream, smear []bool, maxOffset time.Duration) (best *upstream, disagree time.Duration) {
+	var offsets [2][]time.Duration
+	group := func(i int) int {
+		if smear[i] {
+			return 1
+		}
+		return 0
+	}
+	for i, u := range results {
+		if u != nil {
+			offsets[group(i)] = append(offsets[group(i)], u.offset)
+		}
+	}
+	for _, o := range offsets {
+		slices.Sort(o)
+	}
 	var bestOf [2]*upstream
 	for i, u := range results {
 		if u == nil {
 			continue
 		}
-		g := 0
-		if smear[i] {
-			g = 1
+		g := group(i)
+		if o := offsets[g]; len(o) >= 3 && (u.offset-o[len(o)/2]).Abs() > maxOffset {
+			continue
 		}
 		if b := bestOf[g]; b == nil || u.delay < b.delay {
 			bestOf[g] = u
@@ -371,7 +404,16 @@ func (l *limiter) allow(a netip.Addr, now int64) bool {
 	if !a.Unmap().Is4() {
 		n = 8 // IPv6 clients are limited per /64
 	}
-	slot := &l.slots[maphash.Bytes(l.seed, b[:n])&(limitSlots-1)]
+	return l.allowKey(b[:n], now)
+}
+
+// allowKey spends from the budget of any key: an address, or the NTS key of
+// a client that has proved who it is.
+func (l *limiter) allowKey(key []byte, now int64) bool {
+	if l == nil {
+		return true
+	}
+	slot := &l.slots[maphash.Bytes(l.seed, key)&(limitSlots-1)]
 	for {
 		old := slot.Load()
 		tat := max(old, now)
@@ -424,17 +466,41 @@ func (s *server) serve(c *net.UDPConn) {
 		}
 		out = [packetSize]byte{}
 		copy(out[24:32], buf[40:48]) // origin = the client's transmit time
-		if !s.lim.allow(from.Addr(), rx.UnixNano()) {
-			// Over budget: stay silent, with an occasional "RATE" kiss of
-			// death so well-behaved clients know to slow down.
-			if s.limited.Add(1)&7 == 0 {
-				out[0] = 3<<6 | vn<<3 | 4
-				copy(out[12:], "RATE")
-				c.WriteToUDPAddrPort(out[:], from)
+		// NTS requests are checked first (RFC 8915). One that is authentic
+		// has its own budget and only then draws on that of its address,
+		// which anyone can forge.
+		var req *ntsRequest
+		var keys *ntsKeys
+		if n > packetSize && s.nts != nil {
+			if req, err = parseNTS(buf[:n]); err == errNotNTS {
+				req = nil
+			} else if err != nil {
+				s.dropped.Add(1)
+				continue
+			} else {
+				keys = s.nts.authenticate(buf[:n], req, rx)
 			}
-			continue
+		}
+		allowed := keys != nil && s.lim.allowKey(keys.c2s, rx.UnixNano())
+		if !allowed && !s.lim.allow(from.Addr(), rx.UnixNano()) {
+			// Over budget: mostly silence, with an occasional "RATE" kiss of
+			// death so well-behaved clients know to slow down. A random
+			// quarter is answered, so a flood with a forged source address
+			// cannot cut that address off.
+			if roll := rand.IntN(8); roll >= 2 {
+				s.limited.Add(1)
+				if roll == 2 {
+					out[0] = 3<<6 | vn<<3 | 4
+					copy(out[12:], "RATE")
+					c.WriteToUDPAddrPort(out[:], from)
+				}
+				continue
+			}
 		}
 		st := s.st.Load()
+		if st == nil {
+			st = &state{leap: 3} // the clock has not been checked yet
+		}
 		out[0] = st.leap<<6 | vn<<3 | 4
 		out[1] = st.stratum
 		out[2] = buf[2] // poll interval, echoed
@@ -444,31 +510,22 @@ func (s *server) serve(c *net.UDPConn) {
 		copy(out[12:16], st.refid[:])
 		binary.BigEndian.PutUint64(out[16:], st.refTime)
 		binary.BigEndian.PutUint64(out[32:], ntp64(rx))
-		// NTS: authenticate the request and the reply (RFC 8915).
-		if n > packetSize && s.nts != nil {
-			req, err := parseNTS(buf[:n])
-			switch {
-			case err == errNotNTS:
-			case err != nil:
+		if req != nil {
+			now := time.Now()
+			binary.BigEndian.PutUint64(out[40:], ntp64(now))
+			reply, authed := s.nts.ntsReply(buf[:n], req, keys, out[:], now)
+			if reply == nil {
 				s.dropped.Add(1)
 				continue
-			default:
-				now := time.Now()
-				binary.BigEndian.PutUint64(out[40:], ntp64(now))
-				reply, authed := s.nts.ntsReply(buf[:n], req, out[:], now)
-				if reply == nil {
-					s.dropped.Add(1)
-					continue
-				}
-				c.WriteToUDPAddrPort(reply, from)
-				if authed {
-					s.ntsAuthed.Add(1)
-					s.served.Add(1)
-				} else {
-					s.ntsNaks.Add(1)
-				}
-				continue
 			}
+			c.WriteToUDPAddrPort(reply, from)
+			if authed {
+				s.ntsAuthed.Add(1)
+				s.served.Add(1)
+			} else {
+				s.ntsNaks.Add(1)
+			}
+			continue
 		}
 		binary.BigEndian.PutUint64(out[40:], ntp64(time.Now()))
 		// The reply is 48 bytes, never larger than the request.
@@ -640,22 +697,6 @@ func main() {
 		log.Fatalf("bad -refid %q", *refid)
 	}
 
-	if len(listen) == 0 {
-		listen = listFlag{":123"}
-	}
-	ls := &listeners{s: s, specs: listen, bound: map[string]*binding{}, failed: map[string]bool{}}
-	if err := ls.sync(true); err != nil {
-		log.Fatal(err)
-	}
-	if len(ls.bound) == 0 {
-		log.Fatal("could not listen on any address")
-	}
-	go func() {
-		for range time.Tick(*rescan) {
-			ls.sync(false)
-		}
-	}()
-
 	s.smearExtra = map[string]bool{}
 	for _, h := range smearUps {
 		s.smearExtra[h] = true
@@ -705,6 +746,23 @@ func main() {
 	go func() {
 		for range time.Tick(time.Second) {
 			s.refresh()
+		}
+	}()
+
+	// Take requests only now that everything they need is in place.
+	if len(listen) == 0 {
+		listen = listFlag{":123"}
+	}
+	ls := &listeners{s: s, specs: listen, bound: map[string]*binding{}, failed: map[string]bool{}}
+	if err := ls.sync(true); err != nil {
+		log.Fatal(err)
+	}
+	if len(ls.bound) == 0 {
+		log.Fatal("could not listen on any address")
+	}
+	go func() {
+		for range time.Tick(*rescan) {
+			ls.sync(false)
 		}
 	}()
 
