@@ -65,7 +65,7 @@ try:
         if d[1]==0 and d[12:16]==b'RATE': kod+=1
         else: good+=1
 except socket.timeout: pass
-ok('flood of 200 gets %d answers and %d RATE notices'%(good,kod), 8<=good<=12 and 15<=kod<=30)
+ok('flood of 200: the burst and about a quarter of the rest answered (%d), %d RATE notices'%(good,kod), 35<=good<=85 and 10<=kod<=42)
 ok('another client is unaffected', ask(1125,src='127.0.0.60') is not None)
 time.sleep(2.2); ok('budget refills over time', ask(1125) is not None)
 

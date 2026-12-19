@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/netip"
 	"os"
 	"sync"
 	"sync/atomic"
@@ -42,6 +43,7 @@ const (
 	ntsKeyLen       = 32
 	cookiesPerKE    = 8
 	keMaxRequest    = 1024
+	keMaxPerClient  = 16 // concurrent connections from one client
 	exporterLabel   = "EXPORTER-network-time-security"
 	efUniqueID      = 0x0104
 	efCookie        = 0x0204
@@ -92,8 +94,10 @@ func newCookieKeys(seedFile string) (*cookieKeys, error) {
 
 func dayOf(t time.Time) uint32 { return uint32(t.Unix() / 86400) }
 
-// key returns the cookie key for a day, deriving or creating it on first use.
-func (ck *cookieKeys) key(day uint32) *siv {
+// key returns the cookie key for a day, or nil if there is none. The day may
+// come from a cookie nobody has checked yet, so only today's date decides
+// which random keys are made and which are dropped.
+func (ck *cookieKeys) key(day, today uint32) *siv {
 	ck.mu.Lock()
 	defer ck.mu.Unlock()
 	if k := ck.keys[day]; k != nil {
@@ -104,13 +108,15 @@ func (ck *cookieKeys) key(day uint32) *siv {
 		var info [4]byte
 		binary.BigEndian.PutUint32(info[:], day)
 		raw, _ = hkdf.Key(sha256.New, ck.seed, []byte("zamantp nts cookie key"), string(info[:]), 32)
+	} else if day != today {
+		return nil // made by an earlier process, or never
 	} else {
 		rand.Read(raw)
 	}
 	k, _ := newSIV(raw)
 	ck.keys[day] = k
-	for d := range ck.keys { // keep today and the two days before
-		if d+2 < day || d > day+1 {
+	for d := range ck.keys { // keep today, the two days before and tomorrow
+		if d+2 < today || d > today+1 {
 			delete(ck.keys, d)
 		}
 	}
@@ -128,7 +134,7 @@ func (ck *cookieKeys) seal(c2s, s2c []byte, now time.Time) []byte {
 	rand.Read(out[4:20])
 	plain := []byte{0, aeadAESSIVCMAC, 0, 0}
 	plain = append(append(plain, c2s...), s2c...)
-	return append(out, ck.key(day).seal(plain, out[:4], out[4:20])...)
+	return append(out, ck.key(day, day).seal(plain, out[:4], out[4:20])...)
 }
 
 func (ck *cookieKeys) open(cookie []byte, now time.Time) (c2s, s2c []byte, err error) {
@@ -139,7 +145,11 @@ func (ck *cookieKeys) open(cookie []byte, now time.Time) (c2s, s2c []byte, err e
 	if day > today+1 || day+2 < today {
 		return nil, nil, errors.New("cookie key expired")
 	}
-	p, err := ck.key(day).open(cookie[20:], cookie[:4], cookie[4:20])
+	k := ck.key(day, today)
+	if k == nil {
+		return nil, nil, errors.New("no key for this cookie")
+	}
+	p, err := k.open(cookie[20:], cookie[:4], cookie[4:20])
 	if err != nil || len(p) != 4+2*ntsKeyLen || binary.BigEndian.Uint16(p) != aeadAESSIVCMAC {
 		return nil, nil, errors.New("bad cookie")
 	}
@@ -155,6 +165,9 @@ type ntsKE struct {
 	ntpServer string // advertised when set
 	pqOnly    bool
 	slots     chan struct{}
+
+	mu      sync.Mutex
+	clients map[netip.Prefix]int // open connections per client
 
 	sessions, pqSessions, failed atomic.Uint64
 }
@@ -192,17 +205,57 @@ func (ke *ntsKE) serve(l net.Listener) {
 			time.Sleep(50 * time.Millisecond)
 			continue
 		}
+		remote, _ := netip.ParseAddrPort(c.RemoteAddr().String())
+		client := clientNet(remote.Addr())
+		if !ke.enter(client) {
+			c.Close()
+			continue
+		}
 		select {
 		case ke.slots <- struct{}{}:
 			go func() {
-				defer func() { c.Close(); <-ke.slots }()
+				defer func() { c.Close(); <-ke.slots; ke.leave(client) }()
 				if err := ke.session(tls.Server(c, cfg)); err != nil {
 					ke.failed.Add(1)
 				}
 			}()
 		default:
 			c.Close() // busy
+			ke.leave(client)
 		}
+	}
+}
+
+// clientNet is what counts as one client: an IPv4 address or an IPv6 /56.
+func clientNet(a netip.Addr) netip.Prefix {
+	a = a.Unmap().WithZone("")
+	bits := 56
+	if a.Is4() {
+		bits = 32
+	}
+	p, _ := a.Prefix(bits)
+	return p
+}
+
+// enter counts a new connection, or returns false if the client has too many.
+func (ke *ntsKE) enter(client netip.Prefix) bool {
+	ke.mu.Lock()
+	defer ke.mu.Unlock()
+	if ke.clients[client] >= keMaxPerClient {
+		return false
+	}
+	if ke.clients == nil {
+		ke.clients = map[netip.Prefix]int{}
+	}
+	ke.clients[client]++
+	return true
+}
+
+func (ke *ntsKE) leave(client netip.Prefix) {
+	ke.mu.Lock()
+	defer ke.mu.Unlock()
+	if ke.clients[client]--; ke.clients[client] == 0 {
+		delete(ke.clients, client)
 	}
 }
 
@@ -214,10 +267,12 @@ func keRecord(typ uint16, body []byte) []byte {
 
 // session runs one key establishment (RFC 8915 section 4).
 func (ke *ntsKE) session(c *tls.Conn) error {
-	c.SetDeadline(time.Now().Add(10 * time.Second))
+	start := time.Now()
+	c.SetDeadline(start.Add(3 * time.Second)) // idle connections give up their slot early
 	if err := c.Handshake(); err != nil {
 		return err
 	}
+	c.SetDeadline(start.Add(10 * time.Second))
 	cs := c.ConnectionState()
 	if cs.NegotiatedProtocol != "ntske/1" {
 		return errors.New("client did not negotiate ntske/1")
@@ -394,19 +449,32 @@ func extField(typ uint16, body []byte) []byte {
 	return b
 }
 
-// ntsReply verifies an NTS request and builds the protected reply around
-// the 48-byte header. The reply is never larger than the request, so it
-// cannot be used for amplification. On failure it returns a NAK (RFC 8915
-// 5.7): a "NTSN" kiss echoing the unique identifier, unauthenticated.
-func (ke *ntsKE) ntsReply(req []byte, r *ntsRequest, header []byte, now time.Time) ([]byte, bool) {
+// ntsKeys are the two keys a client agreed on in key establishment.
+type ntsKeys struct{ c2s, s2c []byte }
+
+// authenticate opens the cookie of an NTS request and checks the request
+// against the keys inside. It returns nil if either fails.
+func (ke *ntsKE) authenticate(req []byte, r *ntsRequest, now time.Time) *ntsKeys {
 	c2s, s2c, err := ke.cookies.open(r.cookie, now)
-	if err == nil {
-		var k *siv
-		if k, err = newSIV(c2s); err == nil {
-			_, err = k.open(r.ct, req[:r.authStart], r.nonce)
-		}
-	}
 	if err != nil {
+		return nil
+	}
+	k, err := newSIV(c2s)
+	if err != nil {
+		return nil
+	}
+	if _, err = k.open(r.ct, req[:r.authStart], r.nonce); err != nil {
+		return nil
+	}
+	return &ntsKeys{c2s, s2c}
+}
+
+// ntsReply builds the protected reply to an authenticated request around
+// the 48-byte header. The reply is never larger than the request, so it
+// cannot be used for amplification. Without keys it returns a NAK (RFC 8915
+// 5.7): a "NTSN" kiss echoing the unique identifier, unauthenticated.
+func (ke *ntsKE) ntsReply(req []byte, r *ntsRequest, keys *ntsKeys, header []byte, now time.Time) ([]byte, bool) {
+	if keys == nil {
 		nak := make([]byte, packetSize, packetSize+len(r.uid))
 		copy(nak, header)
 		nak[0] = nak[0]&^0xC0 | 3<<6
@@ -419,12 +487,12 @@ func (ke *ntsKE) ntsReply(req []byte, r *ntsRequest, header []byte, now time.Tim
 	// for the client under the server-to-client key.
 	var plain []byte
 	for i := 0; i <= r.placeholders && i < cookiesPerKE; i++ {
-		plain = append(plain, extField(efCookie, ke.cookies.seal(c2s, s2c, now))...)
+		plain = append(plain, extField(efCookie, ke.cookies.seal(keys.c2s, keys.s2c, now))...)
 	}
 	out := append(append([]byte(nil), header...), r.uid...)
 	nonce := make([]byte, 16)
 	rand.Read(nonce)
-	k, _ := newSIV(s2c)
+	k, _ := newSIV(keys.s2c)
 	ct := k.seal(plain, out, nonce)
 	body := binary.BigEndian.AppendUint16(nil, uint16(len(nonce)))
 	body = binary.BigEndian.AppendUint16(body, uint16(len(ct)))

@@ -39,7 +39,7 @@ func ntsTestServer(t *testing.T, seed []byte, pqOnly bool) (*ntsKE, string, *x50
 	if err != nil {
 		t.Fatal(err)
 	}
-	ke := &ntsKE{cookies: ck, ntpPort: 1234, pqOnly: pqOnly, slots: make(chan struct{}, 8)}
+	ke := &ntsKE{cookies: ck, ntpPort: 1234, pqOnly: pqOnly, slots: make(chan struct{}, 256)}
 	if err := ke.loadCert(cf, kf); err != nil {
 		t.Fatal(err)
 	}
@@ -172,7 +172,7 @@ func TestNTSPackets(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	reply, ok := ke.ntsReply(req, p, header, now)
+	reply, ok := ke.ntsReply(req, p, ke.authenticate(req, p, now), header, now)
 	if !ok || len(reply) > len(req) {
 		t.Fatalf("authenticated reply: ok %v, %d bytes for a %d-byte request", ok, len(reply), len(req))
 	}
@@ -207,7 +207,7 @@ func TestNTSPackets(t *testing.T) {
 	bad := append([]byte(nil), req...)
 	bad[45] ^= 1
 	p, _ = parseNTS(bad)
-	if nak, ok := ke.ntsReply(bad, p, header, now); ok || string(nak[12:16]) != "NTSN" || nak[0]>>6 != 3 || !bytes.Contains(nak, uid) {
+	if nak, ok := ke.ntsReply(bad, p, ke.authenticate(bad, p, now), header, now); ok || string(nak[12:16]) != "NTSN" || nak[0]>>6 != 3 || !bytes.Contains(nak, uid) {
 		t.Fatal("tampered request not answered with an NTSN kiss")
 	}
 	// A forged cookie: NAK too.
@@ -215,7 +215,7 @@ func TestNTSPackets(t *testing.T) {
 	forged[30] ^= 1
 	req2, _ := ntsRequestPacket(forged, r.c2s, 0)
 	p, _ = parseNTS(req2)
-	if _, ok := ke.ntsReply(req2, p, header, now); ok {
+	if _, ok := ke.ntsReply(req2, p, ke.authenticate(req2, p, now), header, now); ok {
 		t.Fatal("forged cookie accepted")
 	}
 	// Plain NTP and broken extension fields.

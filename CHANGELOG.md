@@ -4,6 +4,18 @@ All notable changes to Zamantp are listed here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions
 follow [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Fixed
+- A packet with a forged cookie date could delete the key NTS cookies are sealed with, so every NTS client had to start over. Unchecked cookies no longer create or delete keys
+- A request that arrived before the first clock check crashed the server. The sockets now open after the clock check and NTS setup, and a request without a clock state gets an unsynchronised reply
+- One client could hold every NTS key establishment slot with idle connections. Each IPv4 address or IPv6 /56 now gets 16 at a time, and the TLS handshake must finish within 3 seconds
+- Packets with a forged source address could use up that address's rate limit and cut it off. A random quarter of requests over the limit is now answered, and authenticated NTS requests have a budget of their own
+- An upstream could win the selection with impossible timestamps that made its delay look like zero. Such replies are refused, and so are stratum 15 and a root distance over 1.5 seconds
+
+### Changed
+- With three or more upstreams of the same kind (smearing or stepping), those further than `-max-offset` from the median are ignored
+
 ## [0.4.1] - 2026-12-12
 
 ### Fixed
